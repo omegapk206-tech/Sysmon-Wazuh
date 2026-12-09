@@ -1,9 +1,10 @@
 #winget upgrade --all
 
-
 # ============================================================
-# MOTOHOUSE - AUTOMATYCZNA AKTUALIZACJA OPROGRAMOWANIA
-# SYSTEM + USER / ESET PROTECT ON-PREM
+# MOTOHOUSE - WINGET AUTOMATIC UPDATES
+# ESET PROTECT ON-PREM
+# Windows PowerShell 5.1
+# SYSTEM + USER
 # ============================================================
 
 $ErrorActionPreference = "Stop"
@@ -27,77 +28,16 @@ $IsSystem = $Identity.User.Value -eq "S-1-5-18"
 
 Write-Log "================================================"
 Write-Log "START AKTUALIZACJI"
-Write-Log "Komputer: $env:COMPUTERNAME"
-Write-Log "Uzytkownik: $($Identity.Name)"
+Write-Log "KOMPUTER: $env:COMPUTERNAME"
+Write-Log "KONTO: $($Identity.Name)"
 
 # ============================================================
-# CZESC 1 - URUCHOMIENIE JAKO SYSTEM
+# CZESC 1 - SYSTEM
 # ============================================================
 
 if ($IsSystem) {
 
-    Write-Log "TRYB: SYSTEM"
-
-    # Instalacja modulu WinGet dla calego komputera
-
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-        if (!(Get-Module -ListAvailable -Name Microsoft.WinGet.Client)) {
-
-            Write-Log "Instalowanie modulu Microsoft.WinGet.Client"
-
-            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
-
-            Install-Module Microsoft.WinGet.Client `
-                -Repository PSGallery `
-                -Scope AllUsers `
-                -Force `
-                -AllowClobber
-        }
-
-        Import-Module Microsoft.WinGet.Client -Force
-
-        Write-Log "Modul WinGet zaladowany poprawnie"
-
-        # Wykrywanie aktualizacji aplikacji systemowych
-
-        $Packages = @(
-            Get-WinGetPackage -AcceptSourceAgreements |
-            Where-Object { $_.IsUpdateAvailable }
-        )
-
-        Write-Log "Liczba aktualizacji systemowych: $($Packages.Count)"
-
-        foreach ($Package in $Packages) {
-
-            try {
-                Write-Log "AKTUALIZACJA SYSTEM: $($Package | Out-String)"
-
-                $Result = Update-WinGetPackage `
-                    -PSCatalogPackage $Package `
-                    -Mode Silent `
-                    -Scope System `
-                    -ErrorAction Stop
-
-                Write-Log "WYNIK SYSTEM: $($Result | Out-String)"
-            }
-            catch {
-                Write-Log "BLAD SYSTEM: $($_.Exception.Message)"
-            }
-        }
-
-        if ($Packages.Count -eq 0) {
-            Write-Log "Brak aktualizacji systemowych"
-        }
-    }
-    catch {
-        Write-Log "BLAD MODULU SYSTEM: $($_.Exception.Message)"
-    }
-
-    # ========================================================
-    # CZESC 2 - ZADANIE DLA ZALOGOWANYCH UZYTKOWNIKOW
-    # ========================================================
+    Write-Log "TRYB SYSTEM - PRZYGOTOWANIE ZADANIA USER"
 
     try {
 
@@ -109,7 +49,7 @@ if ($IsSystem) {
 
         $Principal = New-ScheduledTaskPrincipal `
             -GroupId "S-1-5-4" `
-            -RunLevel Limited
+            -RunLevel Highest
 
         $Settings = New-ScheduledTaskSettingsSet `
             -ExecutionTimeLimit (New-TimeSpan -Hours 3) `
@@ -122,32 +62,33 @@ if ($IsSystem) {
             -Trigger $Trigger `
             -Principal $Principal `
             -Settings $Settings `
-            -Force | Out-Null
+            -Force `
+            -ErrorAction Stop | Out-Null
 
-        Write-Log "Zadanie aktualizacji uzytkownikow utworzone"
+        Write-Log "ZADANIE UTWORZONE POPRAWNIE"
 
-        # Proba uruchomienia dla aktualnie zalogowanego uzytkownika
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 
-        Start-ScheduledTask -TaskName $TaskName
-
-        Write-Log "Wyslano polecenie uruchomienia zadania USER"
+        Write-Log "WYSŁANO POLECENIE URUCHOMIENIA ZADANIA USER"
 
     }
     catch {
-        Write-Log "BLAD ZADANIA USER: $($_.Exception.Message)"
+        Write-Log "BLAD SYSTEM: $($_.Exception.Message)"
     }
-
 }
 
 # ============================================================
-# CZESC 3 - URUCHOMIENIE JAKO ZWYKLY UZYTKOWNIK
+# CZESC 2 - USER
 # ============================================================
 
 else {
 
-    Write-Log "TRYB: USER"
+    Write-Log "TRYB USER"
+    Write-Log "UZYTKOWNIK: $($Identity.Name)"
 
     try {
+
+        # Wyszukiwanie WinGet
 
         $WingetCommand = Get-Command winget.exe -ErrorAction SilentlyContinue
 
@@ -159,49 +100,59 @@ else {
         }
 
         if (!(Test-Path -LiteralPath $Winget)) {
-            throw "Nie znaleziono winget.exe w profilu uzytkownika"
+            throw "Nie znaleziono winget.exe"
         }
 
-        Write-Log "Winget: $Winget"
+        Write-Log "WINGET: $Winget"
 
-        Write-Log "===== DOSTEPNE AKTUALIZACJE USER ====="
+        # ----------------------------------------------------
+        # RAPORT DOSTEPNYCH AKTUALIZACJI
+        # ----------------------------------------------------
+
+        Write-Log "===== DOSTEPNE AKTUALIZACJE ====="
 
         $Output = & $Winget upgrade `
-            --scope user `
             --accept-source-agreements `
             --disable-interactivity 2>&1
 
-        $ExitCode = $LASTEXITCODE
+        $ListExitCode = $LASTEXITCODE
 
         foreach ($Line in $Output) {
-            Write-Log "$Line"
+            Write-Log ([string]$Line)
         }
 
-        if ($ExitCode -ne 0) {
-            throw "Blad sprawdzania aktualizacji. Kod: $ExitCode"
+        Write-Log "KOD SPRAWDZANIA: $ListExitCode"
+
+        if ($ListExitCode -ne 0) {
+            throw "Nie udalo sie pobrac listy aktualizacji. Kod: $ListExitCode"
         }
 
-        Write-Log "===== ROZPOCZECIE AKTUALIZACJI USER ====="
+        # ----------------------------------------------------
+        # AKTUALIZACJA WSZYSTKICH PAKIETOW
+        # ----------------------------------------------------
+
+        Write-Log "===== ROZPOCZECIE AKTUALIZACJI ====="
 
         $Output = & $Winget upgrade `
             --all `
-            --scope user `
             --silent `
             --disable-interactivity `
             --accept-source-agreements `
             --accept-package-agreements 2>&1
 
-        $ExitCode = $LASTEXITCODE
+        $UpdateExitCode = $LASTEXITCODE
 
         foreach ($Line in $Output) {
-            Write-Log "$Line"
+            Write-Log ([string]$Line)
         }
 
-        if ($ExitCode -ne 0) {
-            Write-Log "BLAD AKTUALIZACJI USER. KOD: $ExitCode"
+        Write-Log "KOD AKTUALIZACJI: $UpdateExitCode"
+
+        if ($UpdateExitCode -eq 0) {
+            Write-Log "OPERACJA WINGET ZAKONCZONA KODEM 0"
         }
         else {
-            Write-Log "AKTUALIZACJE USER ZAKONCZONE POPRAWNIE"
+            Write-Log "BLAD AKTUALIZACJI. KOD: $UpdateExitCode"
         }
 
     }
