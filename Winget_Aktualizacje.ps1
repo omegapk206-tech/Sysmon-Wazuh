@@ -143,7 +143,7 @@ function Install-PowerShell7 {
         }
 
         # Ponowne wykrycie instalacji
-        $PowerShell7 = Get-PowerShell7
+        $PowerShell7 = Install-PowerShell7
 
         if (-not $PowerShell7) {
             throw "Instalacja zakonczona, ale nie znaleziono pwsh.exe."
