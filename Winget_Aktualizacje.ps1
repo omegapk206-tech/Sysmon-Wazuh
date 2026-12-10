@@ -66,6 +66,99 @@ function Get-PowerShell7 {
     return $null
 }
 
+
+function Install-PowerShell7 {
+
+    Write-Log "SPRAWDZANIE POWERSHELL 7..."
+
+    $Existing = Get-PowerShell7
+
+    if ($Existing) {
+        Write-Log "POWERSHELL 7 JEST ZAINSTALOWANY: $Existing"
+        return $Existing
+    }
+
+    Write-Log "BRAK POWERSHELL 7 - ROZPOCZYNAM INSTALACJE."
+
+    $Architecture = $env:PROCESSOR_ARCHITECTURE
+
+    switch ($Architecture) {
+        "AMD64" { $MsiName = "PowerShell-7-win-x64.msi" }
+        "ARM64" { $MsiName = "PowerShell-7-win-arm64.msi" }
+        default {
+            throw "Nieobslugiwana architektura procesora: $Architecture"
+        }
+    }
+
+    $MsiPath = Join-Path $Folder $MsiName
+    $LogPath = Join-Path $Folder "PowerShell7_Install.log"
+
+    $DownloadUrl = "https://aka.ms/powershell-release?tag=stable"
+
+    try {
+        # Pobranie aktualnego instalatora MSI
+        Invoke-WebRequest `
+            -Uri $DownloadUrl `
+            -OutFile $MsiPath `
+            -UseBasicParsing `
+            -ErrorAction Stop
+
+        if (-not (Test-Path $MsiPath)) {
+            throw "Nie znaleziono pobranego instalatora MSI."
+        }
+
+        if ((Get-Item $MsiPath).Length -lt 1MB) {
+            throw "Pobrany instalator jest zbyt maly."
+        }
+
+        Write-Log "POBRANO INSTALATOR POWERSHELL 7."
+
+        # Instalacja dla wszystkich użytkowników
+        $Arguments = @(
+            "/i"
+            "`"$MsiPath`""
+            "/qn"
+            "/norestart"
+            "ADD_PATH=1"
+            "ENABLE_MU=1"
+            "USE_MU=1"
+            "REGISTER_MANIFEST=1"
+            "/L*v"
+            "`"$LogPath`""
+        )
+
+        $Process = Start-Process `
+            -FilePath "$env:SystemRoot\System32\msiexec.exe" `
+            -ArgumentList $Arguments `
+            -Wait `
+            -PassThru `
+            -WindowStyle Hidden
+
+        if ($Process.ExitCode -notin @(0, 3010)) {
+            throw "Instalacja PowerShell 7 nie powiodla sie. Kod MSI: $($Process.ExitCode)"
+        }
+
+        if ($Process.ExitCode -eq 3010) {
+            Write-Log "MSI ZGLOSIL POTRZEBE RESTARTU - RESTART NIE ZOSTANIE WYKONANY."
+        }
+
+        # Ponowne wykrycie instalacji
+        $PowerShell7 = Get-PowerShell7
+
+        if (-not $PowerShell7) {
+            throw "Instalacja zakonczona, ale nie znaleziono pwsh.exe."
+        }
+
+        Write-Log "POWERSHELL 7 ZAINSTALOWANY: $PowerShell7"
+
+        return $PowerShell7
+    }
+    catch {
+        Write-Log "BLAD INSTALACJI POWERSHELL 7: $($_.Exception.Message)"
+        throw
+    }
+}
+
 $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $IsSystem = $Identity.User.Value -eq "S-1-5-18"
 
