@@ -18,6 +18,12 @@ if ($ActualHash -ne $ExpectedHash) {
     throw "NIEPRAWIDLOWY SHA256 instalatora 7-Zip. Instalacja przerwana."
 }
 
+$Process = Start-Process -FilePath $InstallerPath -ArgumentList '/S' -Wait -PassThru
+
+if ($Process.ExitCode -ne 0) {
+    throw "Instalator 7-Zip zakonczyl prace kodem $($Process.ExitCode)"
+}
+
 Log '7-ZIP: SHA-256 prawidlowy. Rozpoczynam instalacje.'
 
 $ErrorActionPreference = 'Stop'
