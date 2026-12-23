@@ -1,11 +1,19 @@
 
+# ============================================================
+# MOTOHOUSE - AKTUALIZACJE APLIKACJI v3
+# Uruchamianie: SYSTEM
+# PowerShell 7
+# ============================================================
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $Dir = 'C:\!APP'
 $Log = Join-Path $Dir 'Likwidacja_Podatnosci.txt'
-$UserScriptUrl = 'https://raw.githubusercontent.com/omegapk206-tech/Sysmon-Wazuh/main/Winget_Aktualizacje_v2.ps1'
-$Pwsh = Join-Path $PSHOME 'pwsh.exe'
+$Pwsh = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+
+$V2Url = 'https://raw.githubusercontent.com/omegapk206-tech/Sysmon-Wazuh/main/Winget_Aktualizacje_v2.ps1'
+$ReleaseApi = 'https://api.github.com/repos/ip7z/7zip/releases/latest'
 
 New-Item -Path $Dir -ItemType Directory -Force | Out-Null
 
@@ -15,25 +23,41 @@ if (-not (Test-Path -LiteralPath $Log)) {
 
 function Log {
     param([string]$Message)
-
     Add-Content -LiteralPath $Log -Value (
-        '{0} | SYSTEM | {1}' -f
-        (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
-        $Message
+        '{0} | SYSTEM | {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
     )
+}
+
+function Get-7ZipRegistration {
+    $Paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+
+    Get-ItemProperty -Path $Paths -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.DisplayName -match '^7-Zip' -and $_.DisplayVersion
+        } |
+        Select-Object -First 1
 }
 
 Log '========== START WDROZENIA =========='
 
-# POWERSHELL 7
+try {
+    if (-not (Test-Path -LiteralPath $Pwsh)) {
+        throw "Nie znaleziono PowerShell 7: $Pwsh"
+    }
 
-if (-not (Test-Path -LiteralPath $Pwsh)) {
-    throw "Nie znaleziono PowerShell 7: $Pwsh"
+    Log "PowerShell 7: $Pwsh"
+}
+catch {
+    Log "BLAD KRYTYCZNY: $($_.Exception.Message)"
+    throw
 }
 
-Log "PowerShell 7: $Pwsh"
-
-# UPRAWNIENIA DO LOGU
+# ------------------------------------------------------------
+# 1. UPRAWNIENIA DO LOGU
+# ------------------------------------------------------------
 
 try {
     & icacls.exe $Log /grant '*S-1-5-32-545:(M)' /C | Out-Null
@@ -43,56 +67,133 @@ catch {
     Log "BLAD uprawnien logu: $($_.Exception.Message)"
 }
 
-# AKTUALIZACJA 7-ZIP PRZEZ WINGET
+# ------------------------------------------------------------
+# 2. AKTUALIZACJA 7-ZIP - OFICJALNY INSTALATOR GITHUB
+# ------------------------------------------------------------
 
 try {
-    Log '7-ZIP: rozpoczecie aktualizacji maszynowej.'
+    Log '7-ZIP: rozpoczecie aktualizacji.'
 
-    $AppInstaller = Get-AppxPackage -AllUsers -Name Microsoft.DesktopAppInstaller |
-        Sort-Object Version -Descending |
-        Select-Object -First 1
+    $Installed = Get-7ZipRegistration
 
-    if (-not $AppInstaller) {
-        throw 'Nie znaleziono Microsoft.DesktopAppInstaller.'
+    if (-not $Installed) {
+        Log '7-ZIP: nie znaleziono instalacji. Pomijam.'
     }
+    else {
+        $CurrentVersion = [string]$Installed.DisplayVersion
+        Log "7-ZIP: zainstalowana wersja $CurrentVersion"
 
-    $WingetPath = Join-Path $AppInstaller.InstallLocation 'winget.exe'
+        $Headers = @{
+            'User-Agent' = 'Motohouse-Software-Updater'
+            'Accept' = 'application/vnd.github+json'
+        }
 
-    if (-not (Test-Path -LiteralPath $WingetPath)) {
-        throw "Nie znaleziono winget.exe: $WingetPath"
+        $Release = Invoke-RestMethod `
+            -Uri $ReleaseApi `
+            -Headers $Headers `
+            -TimeoutSec 60
+
+        $LatestVersion = ([string]$Release.tag_name) -replace '^[vV]', ''
+
+        if ([string]::IsNullOrWhiteSpace($LatestVersion)) {
+            throw 'GitHub nie zwrocil numeru najnowszej wersji 7-Zip.'
+        }
+
+        $CurrentNumber = [int]($CurrentVersion -replace '[^0-9]', '')
+        $LatestNumber = [int]($LatestVersion -replace '[^0-9]', '')
+
+        Log "7-ZIP: najnowsza wersja GitHub $LatestVersion"
+
+        if ($CurrentNumber -ge $LatestNumber) {
+            Log '7-ZIP: program jest aktualny. Pomijam instalacje.'
+        }
+        else {
+            $Asset = $Release.assets |
+                Where-Object { $_.name -match '^7z\d+-x64\.exe$' } |
+                Select-Object -First 1
+
+            if (-not $Asset) {
+                throw 'Nie znaleziono instalatora 64-bitowego w wydaniu GitHub.'
+            }
+
+            $TempDir = Join-Path $env:TEMP 'Motohouse-7zip'
+            New-Item -Path $TempDir -ItemType Directory -Force | Out-Null
+
+            $Installer = Join-Path $TempDir (
+                '7zip-' + [guid]::NewGuid().ToString('N') + '.exe'
+            )
+
+            try {
+                Log "7-ZIP: pobieranie $($Asset.browser_download_url)"
+
+                Invoke-WebRequest `
+                    -Uri $Asset.browser_download_url `
+                    -OutFile $Installer `
+                    -TimeoutSec 180
+
+                if (-not (Test-Path -LiteralPath $Installer)) {
+                    throw 'Nie pobrano instalatora 7-Zip.'
+                }
+
+                $File = Get-Item -LiteralPath $Installer
+
+                if ($File.Length -lt 100000) {
+                    throw 'Pobrany instalator jest zbyt maly.'
+                }
+
+                $Signature = Get-AuthenticodeSignature -FilePath $Installer
+
+                if ($Signature.Status -ne 'Valid') {
+                    throw "Nieprawidlowa sygnatura instalatora: $($Signature.Status)"
+                }
+
+                Log '7-ZIP: podpis cyfrowy instalatora jest prawidlowy.'
+                Log '7-ZIP: uruchamiam instalacje cicha jako SYSTEM.'
+
+                $Process = Start-Process `
+                    -FilePath $Installer `
+                    -ArgumentList '/S' `
+                    -Wait `
+                    -PassThru `
+                    -WindowStyle Hidden
+
+                Log "7-ZIP: kod instalatora $($Process.ExitCode)"
+
+                if ($Process.ExitCode -ne 0) {
+                    throw "Instalator 7-Zip zwrocil kod $($Process.ExitCode)."
+                }
+
+                Start-Sleep -Seconds 3
+
+                $Updated = Get-7ZipRegistration
+
+                if (-not $Updated) {
+                    throw 'Nie znaleziono 7-Zip po instalacji.'
+                }
+
+                Log "7-ZIP: wersja po instalacji $($Updated.DisplayVersion)"
+
+                if ([int]($Updated.DisplayVersion -replace '[^0-9]', '') -lt $LatestNumber) {
+                    throw 'Wersja po instalacji jest nizsza od najnowszej.'
+                }
+
+                Log '7-ZIP: AKTUALIZACJA ZAKONCZONA POMYSLNIE.'
+            }
+            finally {
+                if (Test-Path -LiteralPath $Installer) {
+                    Remove-Item -LiteralPath $Installer -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
     }
-
-    Log "WINGET: $WingetPath"
-
-    $Output = & $WingetPath upgrade `
-        --id 7zip.7zip `
-        --exact `
-        --scope machine `
-        --silent `
-        --accept-source-agreements `
-        --accept-package-agreements `
-        --disable-interactivity `
-        --source winget 2>&1
-
-    $Code = $LASTEXITCODE
-
-    foreach ($Line in $Output) {
-        Log "7-ZIP WINGET: $Line"
-    }
-
-    Log "7-ZIP: kod WinGet: $Code"
-
-    if ($Code -ne 0) {
-        throw "Aktualizacja 7-Zip nie powiodla sie. Kod: $Code"
-    }
-
-    Log '7-ZIP: operacja zakonczona.'
 }
 catch {
     Log "BLAD 7-ZIP: $($_.Exception.Message)"
 }
 
-# AKTUALIZACJA CHROME I EDGE
+# ------------------------------------------------------------
+# 3. CHROME I EDGE - NATYWNE AKTUALIZATORY
+# ------------------------------------------------------------
 
 try {
     $Tasks = Get-ScheduledTask -ErrorAction SilentlyContinue |
@@ -119,26 +220,31 @@ catch {
     Log "BLAD Chrome/Edge: $($_.Exception.Message)"
 }
 
-# AKTUALIZACJA ESET
+# ------------------------------------------------------------
+# 4. ESET ENDPOINT SECURITY
+# ------------------------------------------------------------
 
 try {
-    $ErmmCandidates = @(
+    $Candidates = @(
         "$env:ProgramFiles\ESET\ESET Security\ermm.exe",
         "$env:ProgramFiles\ESET\ESET Endpoint Security\ermm.exe",
         "${env:ProgramFiles(x86)}\ESET\ESET Security\ermm.exe",
         "${env:ProgramFiles(x86)}\ESET\ESET Endpoint Security\ermm.exe"
     )
 
-    $Ermm = $ErmmCandidates |
+    $Ermm = $Candidates |
         Where-Object { $_ -and (Test-Path -LiteralPath $_) } |
         Select-Object -First 1
 
     if ($Ermm) {
-        $P = Start-Process -FilePath $Ermm `
+        $Process = Start-Process `
+            -FilePath $Ermm `
             -ArgumentList 'start update' `
-            -Wait -PassThru -WindowStyle Hidden
+            -Wait `
+            -PassThru `
+            -WindowStyle Hidden
 
-        Log "ESET Endpoint: kod: $($P.ExitCode)"
+        Log "ESET Endpoint: kod $($Process.ExitCode)"
     }
     else {
         Log 'Nie znaleziono ermm.exe.'
@@ -148,7 +254,9 @@ catch {
     Log "BLAD ESET: $($_.Exception.Message)"
 }
 
-# ZADANIA UZYTKOWNIKOW - POBIERANIE V2 Z GITHUB
+# ------------------------------------------------------------
+# 5. ZADANIA AKTUALIZACJI UZYTKOWNIKOW - BEZ LOKALNEGO PS1
+# ------------------------------------------------------------
 
 try {
     $Profiles = Get-CimInstance Win32_UserProfile |
@@ -165,72 +273,58 @@ try {
 
         try {
             $SidObject = New-Object System.Security.Principal.SecurityIdentifier($Sid)
+
             $Account = $SidObject.Translate(
                 [System.Security.Principal.NTAccount]
             ).Value
 
-            $UserCommand = @'
+            $UserBootstrap = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-
-$Url = 'https://raw.githubusercontent.com/omegapk206-tech/Sysmon-Wazuh/main/Winget_Aktualizacje_v2.ps1'
 $Log = 'C:\!APP\Likwidacja_Podatnosci.txt'
 
-try {
+function LogUser {
+    param([string]$Message)
     Add-Content -LiteralPath $Log -Value (
-        '{0} | USER [{1}] | START pobierania v2 z GitHub' -f
-        (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
-        $env:USERNAME
+        '{0} | USER [{1}] | {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $env:USERNAME, $Message
     )
+}
 
-    $Response = Invoke-WebRequest -Uri $Url -UseBasicParsing
+try {
+    LogUser 'START pobierania v2 z GitHub'
 
-    if ($Response.StatusCode -ne 200 -or
-        [string]::IsNullOrWhiteSpace($Response.Content)) {
-        throw "Nieprawidlowa odpowiedz GitHub: $($Response.StatusCode)"
+    $Url = 'https://raw.githubusercontent.com/omegapk206-tech/Sysmon-Wazuh/main/Winget_Aktualizacje_v2.ps1'
+    $Response = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 60
+
+    if ($Response.StatusCode -ne 200 -or [string]::IsNullOrWhiteSpace($Response.Content)) {
+        throw 'Nie udalo sie pobrac skryptu v2.'
     }
 
-    $Script = [scriptblock]::Create($Response.Content)
+    LogUser 'Pobrano v2 z GitHub. Uruchamiam.'
 
-    Add-Content -LiteralPath $Log -Value (
-        '{0} | USER [{1}] | Pobrano v2 z GitHub. Uruchamiam.' -f
-        (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
-        $env:USERNAME
-    )
+    & ([scriptblock]::Create($Response.Content))
 
-    & $Script
+    LogUser 'KONIEC wykonywania v2'
 }
 catch {
-    try {
-        Add-Content -LiteralPath $Log -Value (
-            '{0} | USER [{1}] | BLAD v2: {2}' -f
-            (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
-            $env:USERNAME,
-            $_.Exception.Message
-        )
-    }
-    catch {}
-
-    exit 1
+    LogUser "BLAD pobierania lub uruchamiania v2: $($_.Exception.Message)"
 }
 '@
 
-            $EncodedCommand = [Convert]::ToBase64String(
-                [Text.Encoding]::Unicode.GetBytes($UserCommand)
+            $Encoded = [Convert]::ToBase64String(
+                [System.Text.Encoding]::Unicode.GetBytes($UserBootstrap)
             )
-
-            $Action = New-ScheduledTaskAction `
-                -Execute $Pwsh `
-                -Argument "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $EncodedCommand"
 
             $Principal = New-ScheduledTaskPrincipal `
                 -UserId $Sid `
                 -LogonType Interactive `
                 -RunLevel Limited
 
-            $Trigger = New-ScheduledTaskTrigger `
-                -AtLogOn `
-                -User $Account
+            $Action = New-ScheduledTaskAction `
+                -Execute $Pwsh `
+                -Argument "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $Encoded"
+
+            $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Account
 
             $Settings = New-ScheduledTaskSettingsSet `
                 -StartWhenAvailable `
@@ -244,19 +338,14 @@ catch {
                 -Principal $Principal `
                 -Trigger $Trigger `
                 -Settings $Settings `
-                -Description 'Motohouse - aktualizacje Winget z GitHub' `
+                -Description 'Motohouse - aktualizacje aplikacji uzytkownika' `
                 -Force | Out-Null
 
             Log "UTWORZONO zadanie: $Account ($Sid)"
 
             if ($Profile.Loaded) {
-                try {
-                    Start-ScheduledTask -TaskName $TaskName
-                    Log "URUCHOMIONO zadanie dla zalogowanego profilu: $Account"
-                }
-                catch {
-                    Log "BLAD uruchamiania zadania $Account : $($_.Exception.Message)"
-                }
+                Start-ScheduledTask -TaskName $TaskName
+                Log "URUCHOMIONO zadanie dla zalogowanego profilu: $Account"
             }
         }
         catch {
@@ -265,8 +354,7 @@ catch {
     }
 }
 catch {
-    Log "BLAD tworzenia zadan uzytkownikow: $($_.Exception.Message)"
+    Log "BLAD zadan uzytkownikow: $($_.Exception.Message)"
 }
 
 Log '========== KONIEC WDROZENIA =========='
-
