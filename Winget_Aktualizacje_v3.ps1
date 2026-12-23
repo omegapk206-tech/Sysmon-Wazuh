@@ -98,54 +98,25 @@ catch {
 # ------------------------------------------------------------
 
 try {
-    $SevenZip = 'C:\Program Files\7-Zip\7z.exe'
-    $CurrentVersion = [version]'0.0'
+    Log '7-ZIP: aktualizacja przez WinGet'
+    $winget = "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe"
 
-    if (Test-Path $SevenZip) {
-        $VersionText = (Get-Item $SevenZip).VersionInfo.ProductVersion
-        if ($VersionText -match '\d+\.\d+') {
-            $CurrentVersion = [version]$Matches[0]
-        }
+    if (-not (Test-Path $winget)) {
+        throw 'Nie znaleziono WinGet w profilu użytkownika'
     }
 
-    $TargetVersion = [version]'26.06'
+    $output = & $winget upgrade --id 7zip.7zip --exact --scope machine --silent --accept-source-agreements --accept-package-agreements --disable-interactivity 2>&1
+    $code = $LASTEXITCODE
 
-    if ($CurrentVersion -lt $TargetVersion) {
-        Log "7-ZIP: aktualizacja $CurrentVersion -> $TargetVersion"
-
-        $Installer = Join-Path $env:TEMP '7z2606-x64.exe'
-        $Url = 'https://sourceforge.net/projects/sevenzip/files/7-Zip/26.06/7z2606-x64.exe/download'
-        $ExpectedHash = '9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC'
-
-        Invoke-WebRequest -Uri $Url -OutFile $Installer -UseBasicParsing
-
-        if (-not (Test-Path $Installer) -or (Get-Item $Installer).Length -lt 1MB) {
-            throw 'Nieprawidłowy plik instalatora 7-Zip.'
-        }
-
-        $ActualHash = (Get-FileHash $Installer -Algorithm SHA256).Hash
-
-        if ($ActualHash -ne $ExpectedHash) {
-            throw "Nieprawidłowy SHA256: $ActualHash"
-        }
-
-        $P = Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru
-
-        if ($P.ExitCode -ne 0) {
-            throw "Instalator zakończył się kodem $($P.ExitCode)."
-        }
-
-        Start-Sleep -Seconds 3
-
-        if (-not (Test-Path $SevenZip)) {
-            throw 'Brak 7z.exe po instalacji.'
-        }
-
-        Log "7-ZIP: zakończono instalację. Wersja: $((Get-Item $SevenZip).VersionInfo.ProductVersion)"
-        Remove-Item $Installer -Force -ErrorAction SilentlyContinue
-    } else {
-        Log "7-ZIP: wersja $CurrentVersion – bez aktualizacji."
+    foreach ($line in $output) {
+        Log "7-ZIP WINGET: $line"
     }
+
+    if ($code -ne 0) {
+        throw "WinGet zakończył aktualizację kodem $code"
+    }
+
+    Log '7-ZIP: WinGet zakończył aktualizację'
 }
 catch {
     Log "BLAD 7-ZIP: $($_.Exception.Message)"
