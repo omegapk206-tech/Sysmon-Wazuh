@@ -9,6 +9,17 @@ if ($Signature.Status -ne 'Valid') {
     throw "Nieprawidlowa sygnatura instalatora: $($Signature.Status)"
 }
 
+# Weryfikacja SHA-256 instalatora 7-Zip
+$ExpectedHash = '9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC'
+
+$ActualHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
+
+if ($ActualHash -ne $ExpectedHash) {
+    throw "NIEPRAWIDLOWY SHA256 instalatora 7-Zip. Instalacja przerwana."
+}
+
+Log '7-ZIP: SHA-256 prawidlowy. Rozpoczynam instalacje.'
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
