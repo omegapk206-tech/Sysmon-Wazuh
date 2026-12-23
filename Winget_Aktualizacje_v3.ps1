@@ -5,6 +5,10 @@
 # PowerShell 7
 # ============================================================
 
+if ($Signature.Status -ne 'Valid') {
+    throw "Nieprawidlowa sygnatura instalatora: $($Signature.Status)"
+}
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
