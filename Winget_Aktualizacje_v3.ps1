@@ -1,21 +1,10 @@
 
-# ============================================================
-# MOTOHOUSE - WDROZENIE AKTUALIZACJI APLIKACJI v3
-# Uruchamianie: SYSTEM przez ESET
-# PowerShell 7
-# Skrypty uzytkownika: Winget_Aktualizacje_v2.ps1 z GitHub
-# Bez lokalnego pliku Aktualizacje_User.ps1
-# ============================================================
-
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $Dir = 'C:\!APP'
 $Log = Join-Path $Dir 'Likwidacja_Podatnosci.txt'
-
 $UserScriptUrl = 'https://raw.githubusercontent.com/omegapk206-tech/Sysmon-Wazuh/main/Winget_Aktualizacje_v2.ps1'
-
-# PowerShell 7 - lokalizacja aktualnie uruchomionego pwsh.exe
 $Pwsh = Join-Path $PSHOME 'pwsh.exe'
 
 New-Item -Path $Dir -ItemType Directory -Force | Out-Null
@@ -36,9 +25,7 @@ function Log {
 
 Log '========== START WDROZENIA =========='
 
-# ------------------------------------------------------------
-# 1. KONTROLA POWERSHELL 7
-# ------------------------------------------------------------
+# POWERSHELL 7
 
 if (-not (Test-Path -LiteralPath $Pwsh)) {
     throw "Nie znaleziono PowerShell 7: $Pwsh"
@@ -46,9 +33,7 @@ if (-not (Test-Path -LiteralPath $Pwsh)) {
 
 Log "PowerShell 7: $Pwsh"
 
-# ------------------------------------------------------------
-# 2. UPRAWNIENIA DO LOGU
-# ------------------------------------------------------------
+# UPRAWNIENIA DO LOGU
 
 try {
     & icacls.exe $Log /grant '*S-1-5-32-545:(M)' /C | Out-Null
@@ -58,9 +43,7 @@ catch {
     Log "BLAD uprawnien logu: $($_.Exception.Message)"
 }
 
-# ------------------------------------------------------------
-# 3. AKTUALIZACJA 7-ZIP PRZEZ WINGET - SYSTEM
-# ------------------------------------------------------------
+# AKTUALIZACJA 7-ZIP PRZEZ WINGET
 
 try {
     Log '7-ZIP: rozpoczecie aktualizacji maszynowej.'
@@ -75,14 +58,11 @@ try {
 
     $WingetPath = Join-Path $AppInstaller.InstallLocation 'winget.exe'
 
-    Log "APP INSTALLER: $($AppInstaller.Version)"
-    Log "WINGET: $WingetPath"
-
     if (-not (Test-Path -LiteralPath $WingetPath)) {
         throw "Nie znaleziono winget.exe: $WingetPath"
     }
 
-    Log '7-ZIP: sprawdzanie dostepnosci aktualizacji.'
+    Log "WINGET: $WingetPath"
 
     $Output = & $WingetPath upgrade `
         --id 7zip.7zip `
@@ -106,15 +86,13 @@ try {
         throw "Aktualizacja 7-Zip nie powiodla sie. Kod: $Code"
     }
 
-    Log '7-ZIP: zakonczono operacje WinGet.'
+    Log '7-ZIP: operacja zakonczona.'
 }
 catch {
     Log "BLAD 7-ZIP: $($_.Exception.Message)"
 }
 
-# ------------------------------------------------------------
-# 4. CHROME I EDGE - NATYWNE AKTUALIZATORY
-# ------------------------------------------------------------
+# AKTUALIZACJA CHROME I EDGE
 
 try {
     $Tasks = Get-ScheduledTask -ErrorAction SilentlyContinue |
@@ -138,12 +116,10 @@ try {
     }
 }
 catch {
-    Log "BLAD wykrywania zadan Chrome/Edge: $($_.Exception.Message)"
+    Log "BLAD Chrome/Edge: $($_.Exception.Message)"
 }
 
-# ------------------------------------------------------------
-# 5. ESET ENDPOINT SECURITY
-# ------------------------------------------------------------
+# AKTUALIZACJA ESET
 
 try {
     $ErmmCandidates = @(
@@ -162,19 +138,17 @@ try {
             -ArgumentList 'start update' `
             -Wait -PassThru -WindowStyle Hidden
 
-        Log "ESET Endpoint: uruchomiono aktualizacje. Kod: $($P.ExitCode)"
+        Log "ESET Endpoint: kod: $($P.ExitCode)"
     }
     else {
-        Log 'Nie znaleziono ermm.exe - pomijam aktualizacje ESET.'
+        Log 'Nie znaleziono ermm.exe.'
     }
 }
 catch {
     Log "BLAD ESET: $($_.Exception.Message)"
 }
 
-# ------------------------------------------------------------
-# 6. ZADANIA UZYTKOWNIKOW - V2 BEZPOSREDNIO Z GITHUB
-# ------------------------------------------------------------
+# ZADANIA UZYTKOWNIKOW - POBIERANIE V2 Z GITHUB
 
 try {
     $Profiles = Get-CimInstance Win32_UserProfile |
@@ -191,13 +165,9 @@ try {
 
         try {
             $SidObject = New-Object System.Security.Principal.SecurityIdentifier($Sid)
-
             $Account = $SidObject.Translate(
                 [System.Security.Principal.NTAccount]
             ).Value
-
-            # Zadanie pobiera Winget_Aktualizacje_v2.ps1
-            # z GitHuba i wykonuje go bez zapisywania pliku PS1.
 
             $UserCommand = @'
 $ErrorActionPreference = 'Stop'
@@ -220,19 +190,20 @@ try {
         throw "Nieprawidlowa odpowiedz GitHub: $($Response.StatusCode)"
     }
 
+    $Script = [scriptblock]::Create($Response.Content)
+
     Add-Content -LiteralPath $Log -Value (
         '{0} | USER [{1}] | Pobrano v2 z GitHub. Uruchamiam.' -f
         (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
         $env:USERNAME
     )
 
-    & ([scriptblock]::Create($Response.Content))
-
+    & $Script
 }
 catch {
     try {
         Add-Content -LiteralPath $Log -Value (
-            '{0} | USER [{1}] | BLAD pobierania/wykonania v2: {2}' -f
+            '{0} | USER [{1}] | BLAD v2: {2}' -f
             (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
             $env:USERNAME,
             $_.Exception.Message
