@@ -1,7 +1,8 @@
 
 # ============================================================
-# MOTOHOUSE - WDROZENIE AKTUALIZACJI APLIKACJI
+# MOTOHOUSE - WDROZENIE AKTUALIZACJI APLIKACJI v3
 # Uruchamianie: SYSTEM
+# PowerShell 7
 # ============================================================
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,7 @@ $ProgressPreference = 'SilentlyContinue'
 $Dir      = 'C:\!APP'
 $Log      = Join-Path $Dir 'Likwidacja_Podatnosci.txt'
 $UserFile = Join-Path $Dir 'Aktualizacje_User.ps1'
+$Pwsh     = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
 
 New-Item -Path $Dir -ItemType Directory -Force | Out-Null
 if (-not (Test-Path $Log)) {
@@ -26,7 +28,7 @@ function Log {
 Log '========== START WDROZENIA =========='
 
 # ------------------------------------------------------------
-# 1. UTWORZENIE SKRYPTU UZYTKOWNIKA
+# 1. SKRYPT AKTUALIZACJI UZYTKOWNIKA
 # ------------------------------------------------------------
 
 $UserScript = @'
@@ -47,13 +49,17 @@ try {
     $Winget = Get-Command winget.exe -ErrorAction SilentlyContinue |
         Select-Object -First 1
 
-    if (-not $Winget) {
+    $WingetPath = $null
+
+    if ($Winget) {
+        $WingetPath = $Winget.Source
+    }
+
+    if (-not $WingetPath) {
         $Candidate = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
         if (Test-Path $Candidate) {
             $WingetPath = $Candidate
         }
-    } else {
-        $WingetPath = $Winget.Source
     }
 
     if ($WingetPath -and (Test-Path $WingetPath)) {
@@ -61,15 +67,22 @@ try {
 
         $Output = & $WingetPath upgrade --all --scope user `
             --silent --disable-interactivity `
-            --accept-source-agreements --accept-package-agreements 2>&1
+            --accept-source-agreements `
+            --accept-package-agreements 2>&1
+
+        $Code = $LASTEXITCODE
 
         foreach ($Line in $Output) {
             LogUser ([string]$Line)
         }
 
-        $Code = $LASTEXITCODE
         LogUser "WinGet kod zakończenia: $Code"
-    } else {
+
+        if ($Code -ne 0) {
+            LogUser "OSTRZEZENIE: WinGet zwrócił kod $Code"
+        }
+    }
+    else {
         LogUser 'POMINIĘTO WinGet: brak winget.exe w profilu użytkownika.'
     }
 }
@@ -89,41 +102,73 @@ catch {
     throw
 }
 
-# Uprawnienia: użytkownicy mogą czytać skrypt i dopisywać do logu.
-& icacls.exe $UserFile /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*S-1-5-32-545:(RX)' /C | Out-Null
+# ------------------------------------------------------------
+# 2. UPRAWNIENIA DO SKRYPTU I LOGU
+# ------------------------------------------------------------
+
+& icacls.exe $UserFile /inheritance:r /grant:r `
+    '*S-1-5-18:(F)' `
+    '*S-1-5-32-544:(F)' `
+    '*S-1-5-32-545:(RX)' /C | Out-Null
+
 & icacls.exe $Log /grant '*S-1-5-32-545:(M)' /C | Out-Null
 
 # ------------------------------------------------------------
-# 2. AKTUALIZACJA 7-ZIP
+# 3. AKTUALIZACJA 7-ZIP PRZEZ WINGET - SYSTEM
 # ------------------------------------------------------------
 
 try {
-    Log '7-ZIP: aktualizacja przez WinGet'
-    $winget = "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe"
+    Log '7-ZIP: rozpoczęcie aktualizacji maszynowej'
 
-    if (-not (Test-Path $winget)) {
-        throw 'Nie znaleziono WinGet w profilu użytkownika'
+    $AppInstaller = Get-AppxPackage -AllUsers -Name Microsoft.DesktopAppInstaller |
+        Sort-Object Version -Descending |
+        Select-Object -First 1
+
+    if (-not $AppInstaller) {
+        throw 'Nie znaleziono Microsoft.DesktopAppInstaller.'
     }
 
-    $output = & $winget upgrade --id 7zip.7zip --exact --scope machine --silent --accept-source-agreements --accept-package-agreements --disable-interactivity 2>&1
-    $code = $LASTEXITCODE
+    $WingetPath = Join-Path $AppInstaller.InstallLocation 'winget.exe'
 
-    foreach ($line in $output) {
-        Log "7-ZIP WINGET: $line"
+    Log "APP INSTALLER: $($AppInstaller.Version)"
+    Log "WINGET: $WingetPath"
+
+    if (-not (Test-Path $WingetPath)) {
+        throw "Nie znaleziono pliku winget.exe: $WingetPath"
     }
 
-    if ($code -ne 0) {
-        throw "WinGet zakończył aktualizację kodem $code"
+    Log '7-ZIP: sprawdzanie dostępności aktualizacji'
+
+    $Output = & $WingetPath upgrade `
+        --id 7zip.7zip `
+        --exact `
+        --scope machine `
+        --silent `
+        --accept-source-agreements `
+        --accept-package-agreements `
+        --disable-interactivity `
+        --source winget 2>&1
+
+    $Code = $LASTEXITCODE
+
+    foreach ($Line in $Output) {
+        Log "7-ZIP WINGET: $Line"
     }
 
-    Log '7-ZIP: WinGet zakończył aktualizację'
+    Log "7-ZIP: kod WinGet: $Code"
+
+    if ($Code -ne 0) {
+        throw "Aktualizacja 7-Zip nie powiodła się. Kod: $Code"
+    }
+
+    Log '7-ZIP: zakończono operację WinGet'
 }
 catch {
     Log "BLAD 7-ZIP: $($_.Exception.Message)"
 }
 
 # ------------------------------------------------------------
-# 3. CHROME I EDGE - NATYWNE AKTUALIZATORY
+# 4. CHROME I EDGE - NATYWNE AKTUALIZATORY
 # ------------------------------------------------------------
 
 try {
@@ -152,7 +197,7 @@ catch {
 }
 
 # ------------------------------------------------------------
-# 4. ESET ENDPOINT SECURITY - AKTUALIZACJA MODULOW
+# 5. ESET ENDPOINT SECURITY
 # ------------------------------------------------------------
 
 try {
@@ -169,10 +214,12 @@ try {
 
     if ($Ermm) {
         $P = Start-Process -FilePath $Ermm `
-            -ArgumentList 'start update' -Wait -PassThru -WindowStyle Hidden
+            -ArgumentList 'start update' `
+            -Wait -PassThru -WindowStyle Hidden
 
         Log "ESET Endpoint: uruchomiono aktualizację. Kod: $($P.ExitCode)"
-    } else {
+    }
+    else {
         Log 'Nie znaleziono ermm.exe – pominięto aktualizację ESET.'
     }
 }
@@ -181,10 +228,14 @@ catch {
 }
 
 # ------------------------------------------------------------
-# 5. ZADANIA DLA PROFILI UZYTKOWNIKOW
+# 6. ZADANIA DLA PROFILI UZYTKOWNIKOW
 # ------------------------------------------------------------
 
 try {
+    if (-not (Test-Path $Pwsh)) {
+        throw "Nie znaleziono PowerShell 7: $Pwsh"
+    }
+
     $Profiles = Get-CimInstance Win32_UserProfile |
         Where-Object {
             -not $_.Special -and
@@ -199,6 +250,7 @@ try {
 
         try {
             $SidObject = New-Object System.Security.Principal.SecurityIdentifier($Sid)
+
             $Account = $SidObject.Translate(
                 [System.Security.Principal.NTAccount]
             ).Value
@@ -209,7 +261,7 @@ try {
                 -RunLevel Limited
 
             $Action = New-ScheduledTaskAction `
-                -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+                -Execute $Pwsh `
                 -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$UserFile`""
 
             $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Account
@@ -237,7 +289,7 @@ try {
                     Log "URUCHOMIONO zadanie dla zalogowanego profilu: $Account"
                 }
                 catch {
-                    Log "Nie uruchomiono od razu zadania $Account : $($_.Exception.Message)"
+                    Log "BLAD uruchamiania zadania $Account : $($_.Exception.Message)"
                 }
             }
         }
@@ -251,4 +303,3 @@ catch {
 }
 
 Log '========== KONIEC WDROZENIA =========='
-
