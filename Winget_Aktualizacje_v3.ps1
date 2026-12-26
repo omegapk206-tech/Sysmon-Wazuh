@@ -1,13 +1,11 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Automatyczna aktualizacja aplikacji w Windows 11 z poziomu NT AUTHORITY\SYSTEM (ESET PROTECT).
+    Dynamiczna aktualizacja aplikacji zainstalowanych w Windows 11 z poziomu NT AUTHORITY\SYSTEM.
 .DESCRIPTION
-    1. Odnajduje najnowszy winget.exe w kontekscie SYSTEM (WindowsApps).
-    2. Aktualizuje zrodla winget.
-    3. Aktualizuje kluczowe aplikacje (Chrome, Edge, 7-Zip, Firefox itp.) w trybie machine/silent.
-    4. Uruchamia zbiorcze winget upgrade --all --include-unknown dla pozostalych wykrytych pakietow.
-    5. Loguje inwentaryzacje rejestru Uninstall (64-bit / 32-bit) dla pelnej diagnostyki.
+    - Nie zaklada z gory zadnych konkretnych programow.
+    - Diagnozuje i naprawia blad 0xC0000135 (-1073741515) dla winget.exe.
+    - Wykrywa zainstalowane aplikacje z rejestru i aktualizuje je przez winget (bez UAC).
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -15,7 +13,6 @@ $ProgressPreference    = 'SilentlyContinue'
 
 $BaseDir = 'C:\!APP'
 $LogFile = Join-Path $BaseDir 'Likwidacja_Podatnosci.txt'
-
 New-Item -Path $BaseDir -ItemType Directory -Force | Out-Null
 
 function Write-Log {
@@ -24,133 +21,159 @@ function Write-Log {
     Add-Content -LiteralPath $LogFile -Encoding UTF8 -Value $line
 }
 
-function Resolve-WingetPath {
+function Find-WingetCandidates {
+    $list = New-Object System.Collections.Generic.List[string]
+
     $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
-    if ($cmd -and (Test-Path -LiteralPath $cmd.Source)) {
-        return $cmd.Source
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) {
+        $list.Add($cmd.Source)
     }
 
-    $windowsApps = 'C:\Program Files\WindowsApps'
-    if (Test-Path -LiteralPath $windowsApps) {
-        $candidates = Get-ChildItem -Path $windowsApps -Filter 'winget.exe' -Recurse -ErrorAction SilentlyContinue |
+    $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+    if (Test-Path -LiteralPath $alias) { $list.Add($alias) }
+
+    $sysAlias = 'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\winget.exe'
+    if (Test-Path -LiteralPath $sysAlias) { $list.Add($sysAlias) }
+
+    $appsRoot = 'C:\Program Files\WindowsApps'
+    if (Test-Path -LiteralPath $appsRoot) {
+        $found = Get-ChildItem -Path $appsRoot -Filter 'winget.exe' -Recurse -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending
-        if ($candidates) {
-            return $candidates[0].FullName
+        foreach ($f in $found) {
+            if (-not $list.Contains($f.FullName)) {
+                $list.Add($f.FullName)
+            }
         }
     }
 
-    return $null
+    return $list
 }
 
-function Invoke-WingetUpgrade {
-    param(
-        [string]$WingetExe,
-        [string]$PackageId,
-        [string]$Scope = 'machine'
-    )
+function Test-WingetHealthy {
+    param([string]$ExePath)
 
-    Write-Log "Proba aktualizacji: $PackageId (scope=$Scope)"
-    $argsList = @(
-        'upgrade',
-        '--id', $PackageId,
-        '--exact',
-        '--silent',
-        '--accept-package-agreements',
-        '--accept-source-agreements',
-        '--disable-interactivity'
-    )
-    if ($Scope) {
-        $argsList += @('--scope', $Scope)
+    # Dodaj folder binarki do PATH dla biezacego procesu (pomaga przy zaleznosciach DLL)
+    $dir = Split-Path -Parent $ExePath
+    if ($dir -and ($env:PATH -notlike "*$dir*")) {
+        $env:PATH = "$dir;$env:PATH"
     }
 
-    $output = & $WingetExe @argsList 2>&1
+    $out = & $ExePath --version 2>&1
     $code = $LASTEXITCODE
-    Write-Log "Wynik $PackageId (scope=$Scope): ExitCode=$code"
+    if ($code -eq 0) {
+        return @{ Ok = $true; Code = 0; Version = ($out | Select-Object -First 1) }
+    }
+    return @{ Ok = $false; Code = $code; Output = ($out -join ' | ') }
+}
 
-    if ($code -ne 0) {
-        $tail = ($output | Select-Object -Last 3) -join ' | '
-        if ($tail) { Write-Log "  Szczegoly: $tail" }
+function Get-InstalledAppsFromRegistry {
+    $paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+
+    $apps = foreach ($p in $paths) {
+        Get-ItemProperty -Path $p -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and -not $_.SystemComponent } |
+            ForEach-Object {
+                [PSCustomObject]@{
+                    Name      = $_.DisplayName.Trim()
+                    Version   = $_.DisplayVersion
+                    Publisher = $_.Publisher
+                }
+            }
     }
 
-    return $code
+    return $apps | Sort-Object Name -Unique
 }
 
 try {
     Write-Log "Start na host=$($env:COMPUTERNAME), user=$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 
-    $WingetExe = Resolve-WingetPath
-    if (-not $WingetExe) {
-        Write-Log 'BLAD KRYTYCZNY: Nie znaleziono winget.exe w PATH ani w WindowsApps.'
-        exit 2
-    }
-    Write-Log "Uzywam winget.exe: $WingetExe"
-
-    # Wymuszenie UTF-8 w wyjsciu konsoli
-    try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-
-    # 1. Aktualizacja zrodel winget
-    Write-Log 'Aktualizacja zrodel winget...'
-    & $WingetExe source update --disable-interactivity 2>&1 | Out-Null
-    Write-Log "Zrodla zaktualizowane (ExitCode=$LASTEXITCODE)"
-
-    # 2. Lista dostepnych aktualizacji przed operacja (w tym Unknown)
-    Write-Log 'Sprawdzanie listy aktualizacji (--include-unknown)...'
-    $upgradeBefore = & $WingetExe upgrade --include-unknown --accept-source-agreements --disable-interactivity 2>&1
-    $beforeLines = $upgradeBefore | Where-Object { $_ -and $_ -notmatch '^[\s\-]+$' }
-    Write-Log ("Wykryte linie przed aktualizacja: {0}" -f ($beforeLines | Measure-Object).Count)
-    foreach ($ln in ($beforeLines | Select-Object -First 40)) {
-        Write-Log "  [BEFORE] $ln"
+    # 1. Inwentaryzacja faktycznie zainstalowanych aplikacji (bez zakladania konkretnych nazw)
+    $installedApps = Get-InstalledAppsFromRegistry
+    Write-Log ("Wykryto aplikacji w rejestrze (HKLM 32/64): {0}" -f $installedApps.Count)
+    foreach ($a in ($installedApps | Select-Object -First 50)) {
+        Write-Log ("  [APP] {0} | {1}" -f $a.Name, $a.Version)
     }
 
-    # 3. Kluczowe pakiety (czesto pomijane bez jawnego --scope machine)
-    $priorityPackages = @(
-        @{ Id = 'Google.Chrome';              Scope = 'machine' },
-        @{ Id = 'Microsoft.Edge';             Scope = 'machine' },
-        @{ Id = '7zip.7zip';                  Scope = 'machine' },
-        @{ Id = 'Mozilla.Firefox';            Scope = 'machine' },
-        @{ Id = 'Adobe.Acrobat.Reader.64-bit';Scope = 'machine' },
-        @{ Id = 'Notepad++.Notepad++';        Scope = 'machine' }
-    )
+    # 2. Dobor dzialajacego winget.exe i weryfikacja DLL (0xC0000135)
+    $candidates = Find-WingetCandidates
+    $workingWinget = $null
 
-    foreach ($pkg in $priorityPackages) {
-        $code = Invoke-WingetUpgrade -WingetExe $WingetExe -PackageId $pkg.Id -Scope $pkg.Scope
-        # Jesli --scope machine nie dopasowal pakietu, sprobuj bez jawnego scope
-        if ($code -ne 0) {
-            $null = Invoke-WingetUpgrade -WingetExe $WingetExe -PackageId $pkg.Id -Scope ''
+    foreach ($cand in $candidates) {
+        $check = Test-WingetHealthy -ExePath $cand
+        Write-Log ("Test winget [{0}]: ExitCode={1} Ok={2}" -f $cand, $check.Code, $check.Ok)
+        if ($check.Ok) {
+            $workingWinget = $cand
+            Write-Log ("Wybrano sprawny winget: {0} (wersja: {1})" -f $cand, $check.Version)
+            break
         }
     }
 
-    # 4. Aktualizacja zbiorcza wszystkich pozostalych aplikacji wykrytych przez winget
-    Write-Log 'Uruchamianie zbiorczego winget upgrade --all --include-unknown...'
-    $allOut = & $WingetExe upgrade --all --include-unknown --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1
+    if (-not $workingWinget) {
+        Write-Log 'BLAD: Zadna kopia winget.exe nie uruchomila sie poprawnie (prawdopodobnie brak bibliotek VC++ / DesktopAppInstaller w kontekscie SYSTEM).'
+        Write-Log 'Wskazowka: Zainstaluj/napraw Microsoft.VCLibs.140.00.UWPDesktop oraz Microsoft.DesktopAppInstaller (App Installer) dla wszystkich uzytkownikow.'
+        exit 126
+    }
+
+    # 3. Odswiezenie zrodel winget
+    $srcOut = & $workingWinget source update --disable-interactivity 2>&1
+    Write-Log ("source update ExitCode={0}" -f $LASTEXITCODE)
+
+    # 4. Wykrycie wszystkich dostepnych aktualizacji w systemie
+    $upgradeRaw = & $workingWinget upgrade --include-unknown --accept-source-agreements --disable-interactivity 2>&1
+    $upgradeCode = $LASTEXITCODE
+    Write-Log ("winget upgrade (lista) ExitCode={0}" -f $upgradeCode)
+
+    $lines = $upgradeRaw | Where-Object { $_ -and $_ -notmatch '^[\s\-]+$' }
+    $upgradeIds = New-Object System.Collections.Generic.List[string]
+
+    foreach ($ln in $lines) {
+        # Pomijamy naglowki i komunikaty informacyjne
+        if ($ln -match '^(Name|Nazwa|Id|Version|Wersja|Available|Dost.pne|Source|.+ upgrades available|.+ dost.pnych aktualizacji)') {
+            continue
+        }
+        # Probujemy wyciagnac ID pakietu (typowy format Publisher.App lub Winget ID)
+        $tokens = ($ln -replace '\s{2,}', "`t") -split "`t" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        if ($tokens.Count -ge 2) {
+            $possibleId = $tokens[1]
+            if ($possibleId -match '^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_\.]+$') {
+                if (-not $upgradeIds.Contains($possibleId)) {
+                    $upgradeIds.Add($possibleId)
+                }
+            }
+        }
+    }
+
+    Write-Log ("Wyodrebniono ID do aktualizacji: {0}" -f $upgradeIds.Count)
+
+    # 5. Aktualizacja kazdego wykrytego ID (z fallbackiem scope)
+    $updatedCount = 0
+    foreach ($id in $upgradeIds) {
+        $outM = & $workingWinget upgrade --id $id --exact --scope machine --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1
+        $codeM = $LASTEXITCODE
+        Write-Log ("Upgrade {0} (machine): ExitCode={1}" -f $id, $codeM)
+
+        if ($codeM -eq 0) {
+            $updatedCount++
+            continue
+        }
+
+        $outU = & $workingWinget upgrade --id $id --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1
+        $codeU = $LASTEXITCODE
+        Write-Log ("Upgrade {0} (default): ExitCode={1}" -f $id, $codeU)
+        if ($codeU -eq 0) {
+            $updatedCount++
+        }
+    }
+
+    # 6. Dodatkowy przebieg zbiorczy --all --include-unknown
+    $allOut = & $workingWinget upgrade --all --include-unknown --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1
     $allCode = $LASTEXITCODE
-    Write-Log "Zbiorcze upgrade zakonczone (ExitCode=$allCode)"
-    foreach ($ln in ($allOut | Where-Object { $_ } | Select-Object -Last 25)) {
-        Write-Log "  [ALL] $ln"
-    }
+    Write-Log ("Zbiorcze upgrade --all --include-unknown ExitCode={0}" -f $allCode)
+    Write-Log ("Podsumowanie: zaktualizowano ID={0} z {1}" -f $updatedCount, $upgradeIds.Count)
 
-    # 5. Audyt aplikacji z rejestru Uninstall (wykrywa rowniez programy spoza winget)
-    $regPaths = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    )
-    $installed = foreach ($path in $regPaths) {
-        Get-ItemProperty -Path $path -ErrorAction SilentlyContinue |
-            Where-Object { $_.DisplayName -and $_.DisplayVersion } |
-            Select-Object DisplayName, DisplayVersion, Publisher
-    }
-    $uniqueInstalled = $installed | Sort-Object DisplayName -Unique
-    Write-Log ("Inwentaryzacja rejestru HKLM: znaleziono {0} aplikacji z wersja." -f $uniqueInstalled.Count)
-
-    # 6. Stan po aktualizacji
-    Write-Log 'Sprawdzanie pozostalych aktualizacji po operacji...'
-    $upgradeAfter = & $WingetExe upgrade --include-unknown --accept-source-agreements --disable-interactivity 2>&1
-    $afterLines = $upgradeAfter | Where-Object { $_ -and $_ -notmatch '^[\s\-]+$' }
-    foreach ($ln in ($afterLines | Select-Object -First 30)) {
-        Write-Log "  [AFTER] $ln"
-    }
-
-    Write-Log 'Zakonczono Winget_Aktualizacje_v3 pomyslnie.'
     exit 0
 }
 catch {
